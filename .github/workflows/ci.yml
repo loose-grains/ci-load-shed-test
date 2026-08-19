@@ -1,0 +1,185 @@
+# Webhook-triggered CI that fetches once via the git CLI (no actions/checkout),
+# then fans out lightweight checks on that tree.
+#
+# GitHub delivers pull_request / push events. The fetch job then:
+#   - if a PR number is present: fetch refs/pull/<n>/head, checkout that commit
+#   - otherwise (branch push, or dispatch without a PR): fetch the branch, checkout the commit
+#
+# USE_ORIGIN (dispatch input, or repo variable USE_ORIGIN=true) sends the same
+# fetch through Origin instead of GitHub. Origin jobs install the Origin CLI
+# and sign in with CURSOR_API_KEY (user login, not an installation token).
+name: CI
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+  push:
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: PR number to fetch (leave empty to fetch a branch)
+        required: false
+        type: string
+      branch:
+        description: Branch to fetch when no PR is provided
+        required: false
+        type: string
+        default: main
+      commit:
+        description: Commit SHA to checkout (defaults to the fetched tip)
+        required: false
+        type: string
+      use_origin:
+        description: Fetch through Origin instead of GitHub
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  fetch:
+    name: Fetch from ${{ ((github.event_name == 'workflow_dispatch' && inputs.use_origin) || (github.event_name != 'workflow_dispatch' && vars.USE_ORIGIN == 'true')) && 'Origin' || 'GitHub' }}
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.fetch.outputs.sha }}
+      remote: ${{ steps.fetch.outputs.remote }}
+    steps:
+      - name: Fetch ref and checkout commit
+        id: fetch
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number || inputs.pr_number }}
+          BRANCH_REF: ${{ github.event_name == 'workflow_dispatch' && format('refs/heads/{0}', inputs.branch) || github.ref }}
+          COMMIT: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.event_name == 'push' && github.sha || inputs.commit }}
+          USE_ORIGIN: ${{ github.event_name == 'workflow_dispatch' && inputs.use_origin || github.event_name != 'workflow_dispatch' && vars.USE_ORIGIN == 'true' }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CURSOR_API_KEY: ${{ secrets.CURSOR_API_KEY }}
+        run: |
+          set -euo pipefail
+
+          if [ "${USE_ORIGIN}" = "true" ]; then
+            FETCH_REMOTE="https://origin.cursor.com/anysphere/ci-load-shed-test.git"
+            if [ -z "${CURSOR_API_KEY:-}" ]; then
+              echo "USE_ORIGIN is set but the CURSOR_API_KEY secret is missing"
+              exit 1
+            fi
+          else
+            FETCH_REMOTE="https://github.com/${GITHUB_REPOSITORY}.git"
+          fi
+
+          if [ -n "${PR_NUMBER:-}" ]; then
+            FETCH_REF="refs/pull/${PR_NUMBER}/head"
+          else
+            FETCH_REF="${BRANCH_REF}"
+          fi
+
+          echo "remote=${FETCH_REMOTE}"
+          echo "fetch_ref=${FETCH_REF}"
+          echo "commit=${COMMIT:-<fetched tip>}"
+          echo "pr_number=${PR_NUMBER:-<none>}"
+          echo "use_origin=${USE_ORIGIN}"
+
+          git init --quiet
+          if git remote get-url origin >/dev/null 2>&1; then
+            git remote set-url origin "${FETCH_REMOTE}"
+          else
+            git remote add origin "${FETCH_REMOTE}"
+          fi
+          git config --local advice.detachedHead false
+
+          if [ "${USE_ORIGIN}" = "true" ]; then
+            curl -fsSL https://downloads.cursor.com/origin/install.sh | sh
+            export PATH="${HOME}/.local/bin:${PATH}"
+            origin auth login --local
+            origin auth status
+          else
+            AUTH_B64="$(printf 'x-access-token:%s' "${GITHUB_TOKEN}" | base64 | tr -d '\n')"
+            git config --local "http.https://github.com/.extraheader" "AUTHORIZATION: basic ${AUTH_B64}"
+          fi
+
+          echo "::group::git fetch ${FETCH_REF}"
+          START="$(date +%s)"
+          git fetch --no-tags --prune origin "${FETCH_REF}"
+          END="$(date +%s)"
+          echo "::endgroup::"
+          echo "fetch_seconds=$((END - START))"
+
+          if [ -n "${COMMIT:-}" ]; then
+            git checkout --detach "${COMMIT}"
+          else
+            git checkout --detach FETCH_HEAD
+          fi
+
+          SHA="$(git rev-parse HEAD)"
+          echo "sha=${SHA}" >> "${GITHUB_OUTPUT}"
+          echo "remote=${FETCH_REMOTE}" >> "${GITHUB_OUTPUT}"
+
+          echo "::group::checked-out commit"
+          echo "${SHA}"
+          git log -1 --oneline
+          git status --short --branch
+          echo "::endgroup::"
+
+      # The .git directory holds the full Grafana history (>1GB); the fan-out
+      # jobs only need the working tree.
+      - name: Drop .git before upload
+        run: rm -rf .git
+
+      - name: Upload fetched tree
+        uses: actions/upload-artifact@v4
+        with:
+          name: fetched-source
+          path: .
+          include-hidden-files: true
+
+  ci:
+    name: ${{ matrix.name }}
+    needs: fetch
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Verify tree
+            command: |
+              test -f go.mod && test -f package.json && test -f embed.go
+              FILES="$(find . -type f | wc -l)"
+              echo "files=${FILES}"
+              [ "${FILES}" -gt 20000 ]
+          - name: Go format
+            command: |
+              UNFORMATTED="$(gofmt -l pkg apps 2>/dev/null | grep -v testdata || true)"
+              if [ -n "${UNFORMATTED}" ]; then
+                echo "gofmt needed:"
+                echo "${UNFORMATTED}"
+                exit 1
+              fi
+          - name: Validate package manifests
+            command: |
+              node -e '
+                const fs = require("fs"), path = require("path");
+                let n = 0;
+                (function walk(d) {
+                  for (const e of fs.readdirSync(d, {withFileTypes: true})) {
+                    if (e.name === "node_modules" || e.name === ".git") continue;
+                    const p = path.join(d, e.name);
+                    if (e.isDirectory()) walk(p);
+                    else if (e.name === "package.json") { JSON.parse(fs.readFileSync(p, "utf8")); n++; }
+                  }
+                })(".");
+                console.log("validated " + n + " package.json files");
+                if (n < 20) { console.error("expected at least 20 manifests"); process.exit(1); }'
+    steps:
+      - name: Download fetched tree
+        uses: actions/download-artifact@v4
+        with:
+          name: fetched-source
+
+      - name: Run ${{ matrix.name }}
+        run: ${{ matrix.command }}
