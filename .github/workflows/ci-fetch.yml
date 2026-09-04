@@ -11,9 +11,13 @@
 #   - otherwise (branch push, or dispatch without a PR): fetch the branch, checkout the commit
 #
 # Clone model:
-#   - traditional `git clone --branch <branch>` (all heads, no --depth / --filter /
-#     --single-branch) into an empty workspace, then checkout the target commit
-#   - branch is the PR head branch, dispatch branch input, or the pushed branch
+#   - traditional `git clone <remote>` (default branch, all heads, no --depth /
+#     --filter / --single-branch) into an empty workspace
+#   - checkout the target commit only when that object is already in the clone
+#   - dispatch `branch` input, when set, uses `git clone --branch <branch>`
+#   - Origin login cannot use --local before a clone (no repo yet); the job
+#     bootstraps a temp repo for `origin auth login --local` and promotes the
+#     credential helper to the runner's global git config
 #
 # Each path times the primary git operation and `git checkout` separately. A
 # report job compares all four in the workflow summary.
@@ -207,7 +211,8 @@ jobs:
         env:
           SOURCE: ${{ matrix.source }}
           PR_NUMBER: ${{ github.event.pull_request.number || inputs.pr_number }}
-          CLONE_BRANCH: ${{ github.event_name == 'workflow_dispatch' && inputs.branch || github.event.pull_request.head.ref || github.ref_name }}
+          EVENT_NAME: ${{ github.event_name }}
+          CLONE_BRANCH: ${{ github.event_name == 'workflow_dispatch' && inputs.branch || '' }}
           COMMIT: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.event_name == 'push' && github.sha || inputs.commit }}
           GITHUB_REPOSITORY: ${{ github.repository }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -227,23 +232,31 @@ jobs:
             CLONE_REMOTE="https://github.com/${GITHUB_REPOSITORY}.git"
           fi
 
-          if [ -z "${CLONE_BRANCH:-}" ]; then
-            echo "Clone path requires a branch name"
-            exit 1
-          fi
-
           echo "source=${SOURCE}"
           echo "method=clone"
           echo "remote=${CLONE_REMOTE}"
-          echo "clone_branch=${CLONE_BRANCH}"
+          echo "clone_branch=${CLONE_BRANCH:-<default>}"
           echo "commit=${COMMIT:-<cloned tip>}"
           echo "pr_number=${PR_NUMBER:-<none>}"
 
           if [ "${SOURCE}" = "origin" ]; then
             curl -fsSL https://downloads.cursor.com/origin/install.sh | sh
             export PATH="${HOME}/.local/bin:${PATH}"
-            origin auth login --local
-            origin auth status
+            # `origin auth login --local` writes git config --local, which
+            # requires a repo. Clone has none yet, so bootstrap a temp repo
+            # and promote the credential helper for `git clone`.
+            AUTH_DIR="$(mktemp -d)"
+            git -C "${AUTH_DIR}" init --quiet
+            (
+              cd "${AUTH_DIR}"
+              origin auth login --local
+              origin auth status
+            )
+            if CRED_LINES="$(git -C "${AUTH_DIR}" config --local --get-regexp '^credential\.' )"; then
+              while read -r key value; do
+                git config --global --replace-all "${key}" "${value}"
+              done <<< "${CRED_LINES}"
+            fi
           else
             AUTH_B64="$(printf 'x-access-token:%s' "${GITHUB_TOKEN}" | base64 | tr -d '\n')"
             git config --global "http.https://github.com/.extraheader" "AUTHORIZATION: basic ${AUTH_B64}"
@@ -260,19 +273,29 @@ jobs:
             awk -v ms="$1" 'BEGIN { printf "%d ms (%.3fs)", ms, ms / 1000 }'
           }
 
-          echo "::group::git clone --branch ${CLONE_BRANCH}"
+          CLONE_ARGS=(--progress)
+          PRIMARY_OP="git clone"
+          if [ "${EVENT_NAME}" = "workflow_dispatch" ] && [ -n "${CLONE_BRANCH:-}" ]; then
+            CLONE_ARGS+=(--branch "${CLONE_BRANCH}")
+            PRIMARY_OP="git clone --branch ${CLONE_BRANCH}"
+          fi
+
+          echo "::group::${PRIMARY_OP}"
           CLONE_START="$(now_ns)"
-          git clone --progress --branch "${CLONE_BRANCH}" "${CLONE_REMOTE}" .
+          git clone "${CLONE_ARGS[@]}" "${CLONE_REMOTE}" .
           CLONE_MS="$(elapsed_ms "${CLONE_START}")"
           echo "::endgroup::"
           echo "clone_ms=${CLONE_MS}"
+          CLONED_REF="${CLONE_BRANCH:-$(git symbolic-ref --short HEAD)}"
 
           git config --local advice.detachedHead false
 
           echo "::group::git checkout"
           CHECKOUT_START="$(now_ns)"
-          if [ -n "${COMMIT:-}" ]; then
+          if [ -n "${COMMIT:-}" ] && git cat-file -e "${COMMIT}^{commit}" 2>/dev/null; then
             git checkout --detach "${COMMIT}"
+          elif [ -n "${COMMIT:-}" ]; then
+            echo "Target commit is not in the cloned default-branch history; leaving HEAD as cloned"
           fi
           CHECKOUT_MS="$(elapsed_ms "${CHECKOUT_START}")"
           echo "::endgroup::"
@@ -293,7 +316,6 @@ jobs:
           CHECKOUT_FMT="$(fmt_ms "${CHECKOUT_MS}")"
           TOTAL_MS=$((CLONE_MS + CHECKOUT_MS))
           TOTAL_FMT="$(fmt_ms "${TOTAL_MS}")"
-          PRIMARY_OP="git clone --branch ${CLONE_BRANCH}"
 
           echo "::notice title=${SOURCE_LABEL} clone timings::clone=${CLONE_FMT}; checkout=${CHECKOUT_FMT}; sha=${SHA}"
 
@@ -307,6 +329,7 @@ jobs:
             echo "| **total** | **${TOTAL_FMT}** |"
             echo ""
             echo "- remote: \`${CLONE_REMOTE}\`"
+            echo "- cloned ref: \`${CLONED_REF}\`"
             echo "- sha: \`${SHA}\`"
           } >> "${GITHUB_STEP_SUMMARY}"
 
@@ -318,7 +341,7 @@ jobs:
               "method": "clone",
               "label": "${SOURCE_LABEL} clone",
               "remote": "${CLONE_REMOTE}",
-              "ref": "${CLONE_BRANCH}",
+              "ref": "${CLONED_REF}",
               "primary_op": "${PRIMARY_OP}",
               "sha": "${SHA}",
               "primary_ms": ${CLONE_MS},
